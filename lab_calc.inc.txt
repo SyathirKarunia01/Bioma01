@@ -1,0 +1,86 @@
+static void labEvaluate(const double* x,uint32_t provided){
+ using namespace Lab;
+ auto has=[provided](unsigned j){return j<16 && (provided & (uint32_t(1)<<j));};
+ auto fail=[&](const char* msg){error=msg;};
+ switch(app){
+ case 11:{
+ if(x[0]<=0||x[1]<=0||(has(2)&&x[2]<=0)||(has(3)&&x[3]<=0)){fail("USE POSITIVE VALUES");return;}
+ double l=mode==1?inverseLC(x[0],x[1]):mode==2?x[1]:x[0],c=mode==2?inverseLC(x[0],x[1]):x[1],f=resonance(l,c),test=has(2)?x[2]:f;
+ line(lcTypes[topology]);line("f0=1/(2pi sqrt(LC))");freq(f);num("L",l,"H");num("C",c,"F");num("Test f",test,"Hz");ohm("XL",xl(test,l));ohm("XC",xc(test,c));
+ if(!(l>0&&c>0&&f>0&&xl(test,l)>0&&xc(test,c)>0)){fail("NUMERICAL ERROR");return;}
+ if(topology&&has(3)){double q=quality(topology==2,x[3],xl(f,l));if(q<=0||bandwidth(f,q)<=0){fail("NUMERICAL ERROR");return;}num("Q",q,"");num("BW",bandwidth(f,q),"Hz");line(topology==2?"R across L and C":"Total series R");}else if(topology)line("R needed for Q/BW");line("Ideal; no parasitics");break;}
+ case 12:{
+ int k=mode==2?1:mode==3?5:mode==4?6:3; double gainV=0,out=0;
+ if(x[k]<=x[k+1]||x[k+2]<0||2*x[k+2]>=x[k]-x[k+1]){fail("CHECK RAILS / SWING");return;}
+ line(form().name);line("IDEAL ESTIMATION");
+ if(mode==2){gainV=1;out=x[0];line("Vout = Vin");}
+ else if(mode==3){if(x[1]<=0||x[3]<=0||x[4]<=0||has(8)!=has(9)||(has(9)&&x[9]<=0)){fail("CHECK SUM INPUTS/R");return;}out=-x[4]*(sumTerm(x[0],x[1])+sumTerm(x[2],x[3])+(has(9)?sumTerm(x[8],x[9]):0));num("Gain 1",-x[4]/x[1],"");num("Gain 2",-x[4]/x[3],"");if(has(9))num("Gain 3",-x[4]/x[9],"");line("Vo=-Rf sum(Vi/Ri)");}
+ else if(mode==4){if(x[2]<=0||x[3]<=0||x[4]<=0||x[5]<=0){fail("RESISTORS MUST BE >0");return;}gainV=x[3]/x[2];double m=x[5]/x[4];out=differential(x[0],x[1],gainV,m);if(fabs(gainV-m)>1e-6*fmax(gainV,m))line("Ratios differ: CM leak");else line("Vo=k*(V2-V1)");num("V2",x[1],"V");num("R4/R3",m,"");}
+ else if(mode==5){if(x[0]==0||(x[0]>0&&x[0]<=1)||x[1]<=0){fail("GAIN <0 OR >1; R>0");return;}gainV=x[0];out=gainV*x[2];ohm("Required Rf",x[1]*(gainV<0?-gainV:gainV-1));line("Vo=Av*Vin");}
+ else{if(x[1]<=0||x[2]<=0){fail("RESISTORS MUST BE >0");return;}gainV=gain(mode==1,x[1],x[2]);out=gainV*x[0];line(mode?"Av=1+Rf/Rg":"Av=-Rf/Rin");}
+ if(mode!=3)num(mode==4?"R2/R1":"Gain",gainV,"");num("Vin / V1",mode==5?x[2]:x[0],"V");if(mode==3){num("V2",x[2],"V");if(has(8))num("V3",x[8],"V");}num("Ideal Vo",out,"V");num("Rail +",x[k],"V");num("Rail -",x[k+1],"V");
+ line(out>=x[k]-x[k+2]||out<=x[k+1]+x[k+2]?"Possible saturation":has(k+2)?"Within modeled swing":"Inside rails only");if(!has(k+2))line("Swing spec not set");
+ const int b=form().n;
+ if(has(b)!=has(b+1)||(has(b)&&x[b]>x[b+1])||(has(b+2)&&x[b+2]<=0)||
+    (has(b+3)&&x[b+3]<=0)||(has(b+4)&&x[b+4]<0)||(has(b+5)&&x[b+5]<0)){
+     fail("INVALID OP-AMP SPECS");return;
+ }
+ const double m=mode==4?x[5]/x[4]:0;
+ const double cm=mode==4?x[1]*(m/(1+m)):(mode==1||mode==2)?x[0]:mode==5&&gainV>0?x[2]:0;
+ const double noise=mode==3?1+x[4]*(1/x[1]+1/x[3]+(has(9)?1/x[9]:0)):
+                    mode==2?1:mode==1?gainV:mode==5?(gainV>0?gainV:1-gainV):1+fabs(gainV);
+ if(has(b)){num("Ideal CM",cm,"V");line(cm<x[b]||cm>x[b+1]?"CM OUT OF RANGE":"CM IN MODEL");}else line("CM NOT VERIFIED");
+ if(has(b+2)&&has(b+4)){double bw=x[b+2]/noise;num("Est BW",bw,"Hz");line(x[b+4]>=bw?"AT/ABOVE EST BW":"Below est -3dB BW");}else line("BW NOT VERIFIED");
+ if(has(b+3)&&has(b+4)&&has(b+5)){double slew=tau*x[b+4]*x[b+5]/1e6;num("Slew needed",slew,"V/us");line(slew>x[b+3]?"SLEW LIMIT EXCEEDED":"Slew OK for sine");}else line("SLEW NOT VERIFIED");break;}
+ case 13:{
+ line(topology?"P-CH: magnitudes":"N-CH: magnitudes");
+ if(mode==2){if(x[0]<=x[1]||x[1]<=0||x[2]<=0){fail("DRIVE>PLATEAU>0; I>0");return;}ohm("Total gate R",gateR(x[0],x[1],x[2]));line("(Drive-plateau)/I");line("Includes driver + gate");break;}
+ int i=mode?1:0,r=mode?3:1,v=2,d=mode?12:4,test=mode?13:3,limit=mode?11:5;
+ if(x[i]<0||x[r]<=0||x[v]<=0||(has(d)&&(x[d]<0||x[d]>100))||(has(test)&&x[test]<=0)||(has(limit)&&x[limit]<=0)){fail("CHECK I/R/VGS/DUTY");return;}
+ double pc=cond(x[i],x[r])*(has(d)?x[d]/100:1);num("Conduction",pc,"W");line("P=I^2 R * duty");if(has(limit)&&x[i]>x[limit])line("Above ID rating");
+ if(!has(test))line("Rds test Vgs unknown");else if(fabs(x[test]-x[v])>1e-9)line("Vgs differs from test");
+ if(mode){if(x[0]<=0||x[4]<=0||x[5]<0||x[6]<0||(has(7)&&x[7]<0)||(has(8)&&x[8]< -273.15)||(x[5]+x[6])*x[4]>=1||(has(9)&&x[9]<=0)||(has(10)&&x[10]<=0)){fail("CHECK V/F/EDGE/JA");return;}
+ double ps=switching(x[0],x[1],x[5]+x[6],x[4]),pg=driver(x[7]*1e-9,x[2],x[4]);num("Switch",ps,"W");num("Device loss",pc+ps,"W");if(has(7)){num("Gate driver",pg,"W");num("System total",pc+ps+pg,"W");}else line("GATE CHARGE UNKNOWN");if(!has(7))line("PARTIAL ESTIMATE");if(has(10)&&x[0]>x[10])line("Above VDS rating");if(has(8)&&has(9)){num("Estimated Tj",thermal(x[8],pc+ps,x[9]),"C");line("Compare Tj to spec");}else line("Thermal data missing");line("Hard-switch estimate");}
+ line("SOA NOT VERIFIED");line("Use hot Rds(on)");line("Vth is not drive spec");break;}
+ case 14:{
+ int j=mode==0?3:mode==1?6:5;double nd=has(j)?x[j]:(topology==2?2:1);
+ if(x[0]<=0||x[1]<=0||x[2]<0||nd<(topology==2?2:1)||nd>16||floor(nd)!=nd){fail("CHECK VAC/F/DIODE N");return;}
+ double pk=x[0]*sqrt(2.),drop=nd*x[2],rf=x[1]*(topology?2:1),head=pk-drop;
+ if(mode&&head<=0){fail("PEAK BELOW DIODE DROP");return;}
+ line(rectTypes[topology]);num("AC RMS",x[0],"V");num("Peak",pk,"V");num("Diode drop",drop,"V");num("Ripple f",rf,"Hz");if(topology==1)line("RMS of half winding");
+ if(!mode){num("Average DC",average(pk,drop,topology!=0),"V");line("No capacitor; sine");}
+ else if(mode==2){if(x[3]<=0||x[4]<=0||x[4]>=head){fail("CHECK LOAD / RIPPLE");return;}cap(required(x[3],rf,x[4]));line("C=I/(fr*Vripple)");if(x[4]>.2*head)line("Large ripple: rough");}
+ else{if(x[3]<=0||has(4)==has(5)||(has(4)&&x[4]<=0)||(has(5)&&x[5]<=0)){fail("ENTER C AND ONE I/R");return;}double v=head,i=x[4];if(has(5)){v=head/(1+1/(2*x[5]*rf*x[3]));i=v/x[5];}double r=ripple(i,rf,x[3]);if(r>=head){fail("RIPPLE OUTSIDE MODEL");return;}num("Ripple pp",r,"V");num("Est DC",head-r/2,"V");line("Vripple=I/(fr*C)");if(r>.2*head)line("Large ripple: rough");}
+ line("Source/ESR not modeled");break;}
+ case 15:{
+ double a=x[0],p=x[1],fixed=x[2]+x[3]+x[mode==1?5:6];if(a< -273.15||p<0||x[2]<0||x[3]<0||x[mode==1?5:6]<0||(mode!=1&&x[4]<0)||((mode==1||has(5))&&(x[mode==1?4:5]<= -273.15||x[mode==1?4:5]>1000))){fail("CHECK TEMP / POWER");return;}
+ num("Ambient",a,"C");num("Dissipation",p,"W");num("JC",x[2],"C/W");num("CS",x[3],"C/W");num("Extra TIM",x[mode==1?5:6],"C/W");
+ if(mode==1){if(p==0){line(a<x[4]?"Zero W: no SA limit":"Ambient at/over limit");break;}double r=Lab::sink(a,p,x[4],fixed);num("Tj limit",x[4],"C");if(!Lab::Detail::finite(r)){fail("NUMERICAL ERROR");return;}if(r<=0)line("NO POSITIVE SA LIMIT");else num("Max SA",r,"C/W");line("SA=(Limit-Ta)/P");line("Minus JC, CS and TIM");}
+ else{double sum=fixed+x[4],tj=thermal(a,p,sum);num("SA",x[4],"C/W");num("Total",sum,"C/W");num("Estimated Tj",tj,"C");if(has(5)){num("Tj limit",x[5],"C");num("Margin",x[5]-tj,"C");line(tj>=x[5]?"EXCEEDS LIMIT":x[5]-tj<=10?"WARNING: <=10 C margin":"SAFE IN MODEL");}else line("NO LIMIT DATA");line("Tj=Ta+P*sum(Rth)");}
+ line("Steady state estimate");line("Extra TIM not in CS");break;}
+ }
+}
+
+// UI owns the input buffer. Only the checked entry point reads it.
+void labCalculateChecked(const double* x,size_t length,uint32_t provided){
+ n=page=0;error=nullptr;
+ if(app<11||app>15||mode<0||mode>=counts[app]){error="INVALID MODE";return;}
+ int maxTopology=app==11||app==14?2:app==13?1:0;
+ if(topology<0||topology>maxTopology){error="INVALID TOPOLOGY";return;}
+ const auto count=static_cast<size_t>(fields());
+ if(!x||length<count||count>16){error="INVALID INPUT BUFFER";return;}
+ double values[16]{};
+ for(size_t j=0;j<count;++j){
+   if(!(provided&(uint32_t(1)<<j))){if(!field(j).optional){error="REQUIRED FIELD EMPTY";return;}continue;}
+   if(!Lab::Detail::finite(x[j])){error="INPUT OUT OF RANGE";return;}
+   values[j]=x[j];
+ }
+ labEvaluate(values,provided);
+ if(error)n=0;
+}
+// Legacy API requires a buffer of fields() elements, as a raw pointer has no length.
+void labCalculate(const double* x){
+ uint32_t mask=0;
+ for(unsigned j=0;j<16;++j)if(data[j][0])mask|=uint32_t(1)<<j;
+ labCalculateChecked(x,16,mask);
+}
