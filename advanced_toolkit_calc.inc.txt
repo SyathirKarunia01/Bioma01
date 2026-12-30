@@ -1,0 +1,190 @@
+// Every slot used by a calculation must be described by its form.
+static_assert(forms[6][0].n==5 && forms[6][1].n==5 &&
+ forms[7][0].n==6 && forms[7][1].n==6 &&
+ forms[8][0].n==6 && forms[8][1].n==8 &&
+ !forms[8][1].f[6].optional && forms[8][1].f[7].optional &&
+ forms[10][0].n==4 && forms[10][1].n==4 && forms[10][2].n==5,"Advanced form layout");
+// Unit kind and presence policy in the order consumed by each branch.
+constexpr bool advancedLayout(const Form& spec,const int* kinds,size_t size,unsigned optional){
+ if(!kinds||spec.n<=0||size>std::numeric_limits<unsigned>::digits||size!=size_t(spec.n)||size>sizeof spec.f/sizeof *spec.f)return false;
+ if(size<std::numeric_limits<unsigned>::digits&&(optional>>size)!=0)return false;
+ for(size_t j=0;j<size;++j)
+   if(spec.f[j].kind!=kinds[j]||!validUnit(kinds[j],0)||spec.f[j].optional!=bool(optional&(1u<<j)))return false;
+ return true;
+}
+template<size_t N> constexpr bool advancedLayout(const Form& spec,const int (&kinds)[N],unsigned optional){return advancedLayout(spec,kinds,N,optional);}
+constexpr int capKinds[]={2,5,0,1,5},wireKinds[]={5,6,7,0,0,0};
+constexpr int ccKinds[]={8,0,0,6,0,6},cvKinds[]={8,0,0,6,0,6,0,6};
+constexpr int dcKinds[]={5,6,1,9},acKinds[]={5,6,0,9},energyKinds[]={0,9,0,9,0};
+static_assert(advancedLayout(forms[6][0],capKinds,12)&&advancedLayout(forms[6][1],capKinds,12)&&
+ advancedLayout(forms[7][0],wireKinds,16)&&advancedLayout(forms[7][1],wireKinds,16)&&
+ advancedLayout(forms[8][0],ccKinds,32)&&advancedLayout(forms[8][1],cvKinds,160)&&
+ advancedLayout(forms[10][0],dcKinds,15)&&advancedLayout(forms[10][1],acKinds,8)&&
+ advancedLayout(forms[10][2],energyKinds,24),"Advanced field contracts");
+constexpr size_t advancedPresenceBits=std::numeric_limits<uint32_t>::digits;
+constexpr bool validAdvancedPresence(size_t fields,uint32_t mask){
+ return fields>0 && fields<=advancedPresenceBits &&
+        (fields==advancedPresenceBits || (mask>>fields)==0);
+}
+static_assert(validAdvancedPresence(32,UINT32_MAX) &&
+ !validAdvancedPresence(33,0) && !validAdvancedPresence(0,0) &&
+ validAdvancedPresence(5,31) && !validAdvancedPresence(5,32),"Presence mask boundaries");
+static_assert(outputCapacity>=6+5*capCapacity+5,"Full series capacitor report");
+// A known zero-ohm parallel branch fixes the lumped ESR even if other
+// branches have no ESR entry. In series every branch must be known.
+constexpr bool capEsrKnown(bool series,bool allEsr,bool zeroEsr){
+ return allEsr||(!series&&zeroEsr);
+}
+static_assert(capEsrKnown(false,false,true)&&!capEsrKnown(true,false,true)&&
+ !capEsrKnown(false,false,false)&&capEsrKnown(true,true,false),"Optional ESR and zero branch");
+constexpr bool validChargeSoc(double initial,double target){
+ return initial>=0&&target>=initial&&target<=100;
+}
+static_assert(validChargeSoc(0,0)&&validChargeSoc(100,100)&&
+ !validChargeSoc(50,49)&&!validChargeSoc(-1,50)&&!validChargeSoc(0,101)&&
+ !validChargeSoc(0,Precision::invalid),"Charging SOC boundaries");
+void calculateAdvancedRows(const double* x, size_t count,PendingOutput& out,const uint32_t* provided){
+ using namespace Precision;
+ if(app!=6&&app!=7&&app!=8&&app!=10){error="UNSUPPORTED APP";return;}
+ if(mode<0||mode>=counts[app]){error="UNSUPPORTED MODE";return;}
+ // UI passes its parsed presence mask. Direct SI callers omit optional slots with NaN.
+ const auto& spec=form();
+ if(spec.n<=0){error="INVALID FORM SIZE";return;}
+ const size_t fieldsUsed=static_cast<size_t>(spec.n);
+ if(!x){error="MISSING INPUT ARRAY";return;}
+ constexpr size_t capacity=std::extent<decltype(data)>::value;
+ static_assert(capacity>=8,"Advanced input capacity");
+ double values[capacity]{};
+ bool present[capacity]{};
+ if(!validAdvancedPresence(fieldsUsed,0) || fieldsUsed>sizeof values/sizeof *values || fieldsUsed>sizeof spec.f/sizeof *spec.f || fieldsUsed>sizeof unit/sizeof *unit){error="INVALID FORM SIZE";return;}
+ const uint32_t mask=provided?*provided:0;
+ if(!validAdvancedPresence(fieldsUsed,mask)){error="INVALID PRESENCE MASK";return;}
+ if(count<fieldsUsed){error="INPUT ARRAY TOO SHORT";return;}
+ for(size_t i=0;i<fieldsUsed;++i){
+   const auto& field=spec.f[i];
+   present[i]=provided?bool(mask&(uint32_t(1)<<i)):!(field.optional&&std::isnan(x[i]));
+   if(!present[i]&&field.optional)continue;
+   if(!present[i]){error="REQUIRED FIELD EMPTY";return;}
+   if(!bounded(x[i])){error="INVALID INPUT NUMBER";return;}
+   values[i]=x[i];
+ }
+ switch(app){
+ case 6:{
+ const double e=values[4];
+ if(e<=0){error="INPUT V MUST BE >0";return;}if(!validCapSelection()){error="INVALID CAP COUNT";return;}
+ double cs[capCapacity]{},vs[capCapacity]{},sum=0,lo=0,hi=0,esr=0,maxV=1e24;
+ bool zeroEsr=false,series=!mode,allTol=true,allEsr=true;
+ for(int j=0;j<capCount;++j){
+   double v[capFields]{};
+   bool hasEsr=false,hasTol=false;
+   for(size_t k=0;k<capFields;++k){
+     const bool active=j==component;
+     const auto& field=forms[6][0].f[k]; // Stored bank contains only these four slots.
+     if(active){
+       if(!present[k])continue;
+       v[k]=values[k];
+     }else{
+       const auto& text=capData[j][k];
+       if(!terminated(text)){error="UNTERMINATED CAP INPUT";return;}
+       if(!validUnit(field.kind,capUnit[j][k])){error="INVALID CAP UNIT";return;}
+       if(!text[0]){if(field.optional)continue;error="CHECK ALL CAP FIELDS";return;}
+       if(!parseCapValue(text,k,capUnit[j][k],v[k])){error="CHECK ALL CAP FIELDS";return;}
+     }
+     if(!validCapValue(k,v[k])){error="CHECK CAP FIELD RANGE";return;}
+     if(k==2)hasTol=true;
+     if(k==3)hasEsr=true;
+   }
+   cs[j]=v[0];vs[j]=v[1];if(v[1]<maxV)maxV=v[1];
+   // Tolerance can make an individual reciprocal exceed the display range.
+   // Only the final equivalent value must fit that range.
+   const auto accumulate = [&](double& acc,double value,bool reciprocal){
+     const double contribution=term(value,reciprocal);
+     if(!Precision::finite(contribution)||!Precision::finite(acc+contribution)){error="CAP RESULT RANGE";return false;}
+     acc+=contribution;return true;
+   };
+   if(!accumulate(sum,v[0],series))return;
+   if(hasTol){
+     const double low=product(v[0],1-v[2]/100),high=product(v[0],1+v[2]/100);
+     if(!bounded(low)||!bounded(high)||low<=0||!accumulate(lo,low,series)||!accumulate(hi,high,series)){error="CAP TOL RANGE";return;}
+   }else allTol=false;
+   if(!hasEsr)allEsr=false;
+   else if(v[3]==0)zeroEsr=true;
+   else if(!accumulate(esr,v[3],!series))return;
+ }
+ const double minC=allTol?combine(lo,series):0,maxC=allTol?combine(hi,series):0;
+ const bool knownEsr=capEsrKnown(series,allEsr,zeroEsr);
+ const double totalEsr=knownEsr?(!series&&zeroEsr?0:combine(esr,!series)):0;
+ if((allTol&&(minC<=0||maxC<minC))||!bounded(minC)||!bounded(maxC)||!bounded(totalEsr)||totalEsr<0){error="CAP RESULT RANGE";return;}
+ double total=combine(sum,series);if(total<=0||!bounded(total)){error="CAP RESULT RANGE";return;}{if(!out.line(series?"1/C = sum(1/Ci)":"C = sum(Ci)"))return;}{if(!out.cap(total))return;}{if(!out.num("Input",e,"V"))return;}if(allTol){{if(!out.num("WC min",minC,"F"))return;}{if(!out.num("WC max",maxC,"F"))return;}}else {if(!out.line("Tolerance incomplete"))return;}if(knownEsr){if(!out.ohm("ESR approx",totalEsr))return;}else {if(!out.line("ESR incomplete"))return;}if(!series){if(!validCapValue(1,maxV)){error="CAP RATING RANGE";return;}{if(!out.num("Lowest rating",maxV,"V"))return;}}
+ for(int j=0;j<capCount;++j){static const char* ids[]={"Cap 1","Cap 2","Cap 3","Cap 4","Cap 5","Cap 6"};static_assert(sizeof ids/sizeof *ids==capCapacity,"Capacitor labels");{if(!out.line(ids[j]))return;}double vi=series?seriesVoltage(e,total,cs[j]):e;if(!bounded(vi)||vi<=0||!validCapValue(1,vs[j])){error="CAP VOLTAGE RANGE";return;}const double margin=difference(vs[j],vi);if(!bounded(margin)){error="CAP VOLTAGE RANGE";return;}{if(!out.cap(cs[j]))return;}{if(!out.num("Applied",vi,"V"))return;}{if(!out.num("Rating",vs[j],"V"))return;}{if(!out.num(margin<0?"Over rating":"Margin",margin<0?-margin:margin,"V"))return;}}
+ if(series){{if(!out.line("Ideal voltage split"))return;}{if(!out.line("Leakage shifts V"))return;}{if(!out.line("Check balancing R"))return;}{if(!out.line("Allow for transients"))return;}}else {if(!out.line("Use lowest rating"))return;}{if(!out.line("Not a safety rating"))return;}break;
+ }
+ case 7:{
+ const double a=values[0],b=values[1],c=values[2],d=values[3],e=values[4],f=values[5];
+ if(topology<0||topology>1){error="INVALID MATERIAL";return;}
+ if(a<=0||b<=0||c<=0||f<=0||f>100||(mode?(d<-3||d>40||floor(d)!=d):d<=0)||(present[4]&&(e< -50||e>200))){error="CHECK WIRE INPUTS";return;}
+ double area=mode?awg(int(d)):d,k=wireK(topology,present[4]?e:20,c),allowed=a*(f/100);if(!bounded(area)||area<=0||!bounded(k)||k<=0||!Precision::finite(allowed)||allowed<=0){error="WIRE RESULT RANGE";return;}
+ const double res=quotient(k,area);
+ if(!bounded(res)||res<=0){error="WIRE RESULT RANGE";return;}
+ // allowed lies in [1e-50,1e24]; b*k lies in [1e-48,1e48].
+ // Keep the intermediate outside the display range when necessary.
+ const double drop=product(b,res),minArea=result(b*k/allowed);if(!bounded(drop)||drop<=0||!bounded(minArea)||minArea<=0){error="WIRE RESULT RANGE";return;}const double percent=ratioProduct(100,drop,a),loss=product(b,drop),load=a-drop;const bool nearZero=std::fabs(load)/a<=1e-9;if(!bounded(percent)||!bounded(loss)||(!nearZero&&load>0&&!bounded(load))){error="WIRE RESULT RANGE";return;}{if(!out.line(topology?"ALUMINUM":"COPPER"))return;}{if(!out.num("Supply",a,"V"))return;}{if(!out.num("Current",b,"A"))return;}{if(!out.num("One way",c,"m"))return;}{if(!out.num("Area",area,"mm2"))return;}{if(!out.num("Temp",present[4]?e:20,"C"))return;}{if(!out.ohm("Loop R",res))return;}{if(!out.num("Drop",drop,"V"))return;}{if(!out.num("Drop",percent,"%"))return;}if(nearZero){if(!out.line("Near 0 V: unusable"))return;}else if(drop<a){if(!out.num("Load",load,"V"))return;}else {if(!out.line("Target I infeasible"))return;}{if(!out.num("Loss at input I",loss,"W"))return;}{if(!out.num("Min area",minArea,"mm2"))return;}
+ // Increasing physical area: 40, 39, ..., 0 (1/0), ..., -3 (4/0).
+ int g=40;for(;g>=-3;--g){const double candidate=awg(g);if(!bounded(candidate)||candidate<=0){error="AWG RESULT RANGE";return;}if(candidate>=minArea)break;}if(g< -3){if(!out.line("Needs larger than 4/0"))return;}else{const double recommended=awg(g);
+ const auto dropPercent=[&](double section){return bounded(section)&&section>0?ratioProduct(f,minArea,section):invalid;};
+ const double rec=dropPercent(recommended),thin=g<40?dropPercent(awg(g+1)):0,thick=g>-3?dropPercent(awg(g-1)):0;
+ if(!bounded(recommended)||recommended<minArea||!bounded(rec)||!bounded(thin)||!bounded(thick)){error="AWG RESULT RANGE";return;}
+ if(g<1){{if(!out.line(g==0?"Rec AWG 1/0":g==-1?"Rec AWG 2/0":g==-2?"Rec AWG 3/0":"Rec AWG 4/0"))return;}}else {if(!out.num("Rec AWG",g,""))return;}{if(!out.num("Rec area",recommended,"mm2"))return;}{if(!out.num("Rec drop",rec,"%"))return;}if(g<40){if(!out.num("Thinner drop",thin,"%"))return;}if(g> -3){if(!out.num("Thicker drop",thick,"%"))return;}}
+ {if(!out.line("R = rho*2L/area"))return;}{if(!out.line("Drop is not ampacity"))return;}{if(!out.line("Check insulation/temp"))return;}{if(!out.line("Check install method"))return;}{if(!out.line("Check length/joints"))return;}{if(!out.line("Follow wiring codes"))return;}break;
+ }
+ case 8:{
+ const double a=values[0],b=values[1],c=values[2],d=values[3],e=values[4],f=values[5];
+ if(topology<0||size_t(topology)>=sizeof chemistry/sizeof *chemistry){error="INVALID CHEMISTRY";return;}
+ if(a<=0||!validChargeSoc(b,c)||d<=0||e<=0||e>100||(present[5]&&f<=0)){error="CHECK SOC/I/EFF";return;}if(present[5]&&d>f){error="ABOVE BATTERY I LIMIT";return;}
+ double ah=result(a*((c-b)/100)),eff=e/100;if(!bounded(ah)||ah<0||!bounded(eff)||eff<=0){error="BATTERY RESULT RANGE";return;}{if(!out.line(chemistry[topology]))return;}{if(!out.num("Capacity",a,"Ah"))return;}{if(!out.num("Initial SOC",b,"%"))return;}{if(!out.num("Target SOC",c,"%"))return;}{if(!out.num("Needed",ah,"Ah"))return;}{if(!out.num("Charge",d,"A"))return;}{if(!out.num("Efficiency",e,"%"))return;}{if(!out.line("t = Ah / (I * eff)"))return;}if(!present[5]){if(!out.line("Max current unknown"))return;}
+ if(!mode){const double hours=cc(ah,d,eff);if(!bounded(hours)){error="CC RESULT RANGE";return;}{if(!out.num("CC estimate",hours,"h"))return;}{if(!out.line("No taper modeled"))return;}}else{double trans=values[6]; const double end=present[7]?values[7]:0;if(trans<b||trans>c||(present[7]&&(end<=0||end>d))){error="CHECK CV SOC/CURRENT";return;}// Snap only within a roundoff-scale fraction of the requested SOC span.
+ const double snap=8*std::numeric_limits<double>::epsilon()*(c-b);
+ if(c-trans<=snap)trans=c;else if(trans-b<=snap)trans=b;
+ const bool noCv=trans>=c;
+ double ca=result(a*((trans-b)/100)),cvAh=result(a*((c-trans)/100));if(!bounded(ca)||!bounded(cvAh)||ca<0||cvAh<0){error="CHARGE PHASE RANGE";return;}const double ct=cc(ca,d,eff);if(!bounded(ct)||ct<0){error="CHARGE PHASE RANGE";return;}{if(!out.num("CC phase",ct,"h"))return;}{if(!out.num("CV start SOC",trans,"%"))return;}if(noCv){if(!out.num("Total",ct,"h"))return;}else if(!present[7]){const double fast=cc(cvAh,d,eff);if(!bounded(fast)){error="CHARGE BOUND RANGE";return;}const double lower=sum(ct,fast);if(!bounded(lower)){error="CHARGE BOUND RANGE";return;}{if(!out.num("Min total",lower,"h"))return;}{if(!out.line("Upper bound unknown"))return;}{if(!out.line("CV profile incomplete"))return;}}else{double vt=cv(cvAh,d,end,eff);if(!bounded(vt)){error="CV RESULT RANGE";return;}const double fast=cc(cvAh,d,eff),slow=cc(cvAh,end,eff);if(!bounded(fast)||!bounded(slow)){error="CHARGE BOUND RANGE";return;}const double total=sum(ct,vt),lower=sum(ct,fast),upper=sum(ct,slow);if(!bounded(total)||!bounded(lower)||!bounded(upper)||!orderedEstimate(lower,total,upper)){error="CHARGE BOUND RANGE";return;}{if(!out.num("CV estimate",vt,"h"))return;}{if(!out.num("Total",total,"h"))return;}{if(!out.num("Min total",lower,"h"))return;}{if(!out.num("Max total",upper,"h"))return;}{if(!out.line("Linear I vs added Ah"))return;}{if(!out.line("End I at target SOC"))return;}}}
+ if(!out.line("Estimate; not charger"))return;{if(!out.line("Use battery datasheet"))return;}{if(!out.line("Check battery temp"))return;}{if(!out.line("Not a BMS substitute"))return;}break;
+ }
+ case 10:{
+ double a=values[0],b=values[1],c=values[2];
+ const double d=present[3]?values[3]:0;
+ const double e=mode==2&&present[4]?values[4]:0;
+ if(mode==2){if(a<0||a>1e12||b<0||b>36500.0*86400||c<0||c>1e12||(present[3]&&(d<0||d>86400))||(present[4]&&(e<=0||e>36500||floor(e)!=e))||(present[4]&&!present[3])){error="CHECK TIME/TARIFF";return;}const double k=energy(a,b);if(!bounded(k)){error="ENERGY RESULT RANGE";return;}const double wh=ratioProduct(a,b,3600),cost=product(k,c);if(!bounded(wh)||!bounded(cost)){error="ENERGY RESULT RANGE";return;}{if(!out.num("Power",a,"W"))return;}{if(!out.time("Session",b))return;}{if(!out.num("Tariff",c,"/kWh"))return;}{if(!out.num("Session",wh,"Wh"))return;}{if(!out.num("Session",k,"kWh"))return;}{if(!out.num("Session cost",cost,""))return;}if(present[3]){double day=energy(a,d);if(!bounded(day)){error="ENERGY RESULT RANGE";return;}{if(!out.num("Daily",day,"kWh"))return;}const double month=product(day,30),year=product(day,365);if(!bounded(month)||!bounded(year)){error="ENERGY RESULT RANGE";return;}const double monthCost=product(month,c),yearCost=product(year,c);if(!bounded(month)||!bounded(year)||!bounded(monthCost)||!bounded(yearCost)){error="ENERGY RESULT RANGE";return;}{if(!out.num("30 days",month,"kWh"))return;}{if(!out.num("365 days",year,"kWh"))return;}{if(!out.num("Month cost",monthCost,""))return;}{if(!out.num("Year cost",yearCost,""))return;}if(present[4]){const double chosen=product(day,e);if(!bounded(chosen)){error="ENERGY RESULT RANGE";return;}const double chosenCost=product(chosen,c);if(!bounded(chosen)||!bounded(chosenCost)){error="ENERGY RESULT RANGE";return;}{if(!out.num("Chosen days",chosen,"kWh"))return;}{if(!out.num("Chosen cost",chosenCost,""))return;}}}{if(!out.line("kWh=W*s/3600000"))return;}break;}
+ if(d<0){error="NEGATIVE DURATION";return;}double p;
+ if(mode){if(a<=0||b<=0||c<0||c>1){error="CHECK RMS / PF 0-1";return;}double s=product(a,b);if(!bounded(s)){error="POWER RESULT RANGE";return;}p=product(s,c);const double q=product(s,root((1-c)*(1+c)));if(!bounded(p)||!bounded(q)){error="AC RESULT RANGE";return;}{if(!out.num("RMS",a,"V"))return;}{if(!out.num("RMS",b,"A"))return;}{if(!out.num("PF",c,""))return;}{if(!out.num("Apparent",s,"VA"))return;}{if(!out.num("|Q| sine model",q,"var"))return;}{if(!out.line("Sine waves only"))return;}{if(!out.line("Harmonics not modeled"))return;}{if(!out.line("P=Vrms*Irms*PF"))return;}}
+ else{bool va=present[0],ia=present[1],ra=present[2];if((va&&a<=0)||(ia&&b<=0)||(ra&&c<=0)||int(va)+int(ia)+int(ra)!=2){error="ENTER TWO OF V/I/R";return;}{if(!out.line(!va?"P = I^2*R":!ia?"P = V^2/R":"P = V*I"))return;}if(!va)a=product(b,c);if(!ia)b=quotient(a,c);if(!ra)c=quotient(a,b);if(!bounded(a)||!bounded(b)||!bounded(c)||a<=0||b<=0||c<=0){error="DC RESULT RANGE";return;}p=product(a,b);{if(!out.num("Voltage",a,"V"))return;}{if(!out.num("Current",b,"A"))return;}{if(!out.ohm("Resistance",c))return;}}
+ if(!bounded(p)){error="POWER RESULT RANGE";return;}{if(!out.num("Real power",p,"W"))return;}if(present[3]){const double kwh=energy(p,d);if(!bounded(kwh)){error="ENERGY RESULT RANGE";return;}const double wh=ratioProduct(p,d,3600);if(!bounded(wh)){error="ENERGY RESULT RANGE";return;}{if(!out.num("Energy",wh,"Wh"))return;}{if(!out.num("Energy",kwh,"kWh"))return;}}break;
+ }
+ }
+}
+
+// No result buffer is written until calculation, formatting and optional
+// UI draft validation have completed. The public SI-input API never saves text.
+void runAdvanced(const double* x,size_t count,bool saveUiDraft,const uint32_t* provided){
+ error=nullptr;
+ if(saveUiDraft&&!provided){error="MISSING UI PRESENCE MASK";return;}
+ PendingOutput transaction{};
+ calculateAdvancedRows(x,count,transaction,provided);
+ if(error)return;
+ if(!commitAdvancedOutput(transaction,saveUiDraft))return;
+}
+void advanced(const double* x,size_t count){runAdvanced(x,count,false,nullptr);}
+
+// Compile-time reference cases, independent of OLED and form state.
+static_assert(Precision::near(Precision::combine(Precision::term(100e-6,true)+Precision::term(200e-6,true),true)*1e6, 66.66666666666667), "Series capacitance in uF");
+static_assert(Precision::near(Precision::seriesVoltage(12,Precision::combine(15000,true),100e-6),8), "Ideal voltage division");
+static_assert(Precision::near(Precision::cc(60,10,.9),6.666666666666667), "CC hours");
+static_assert(Precision::near(Precision::energy(100,3600),.1), "Session energy in kWh");
+static_assert(Precision::combine(Precision::term(2,false)+Precision::term(3,false),false)==5,"Parallel capacitance / series ESR");
+static_assert(Precision::near(Precision::combine(Precision::term(2,true)+Precision::term(3,true),true),1.2),"Parallel ESR");
+static_assert(validCapValue(2,0)&&!validCapValue(2,100)&&validCapValue(3,0)&&!validCapValue(0,0),"Capacitor domain");
+static_assert(Precision::near(Precision::energy(125,7200)*1000,250),"Session energy in Wh");
+
+static_assert(Precision::near(Precision::wireK(false,70,10),.4125532),"Copper loop at 70 C");
+static_assert(Precision::near(Precision::wireK(true,70,10),.677646),"Aluminum loop at 70 C");
+static_assert(Precision::near(Precision::energy(250,1800)*.32,.04),"Session cost");
+static_assert(Precision::energy(250,0)==0 && !Precision::bounded(Precision::energy(1e24,1e24)),"Energy boundaries");
